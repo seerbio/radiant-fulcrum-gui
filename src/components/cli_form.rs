@@ -5,7 +5,7 @@ use crate::types::{RunConfig, SearchMode};
 use dioxus::prelude::*;
 use std::path::Path;
 
-use crate::server_fns::{get_job_status, start_workflow_queue, StepProgress};
+use crate::server_fns::{get_job_status, start_workflow_queue, stop_job, StepProgress};
 
 use super::collapsible::{Collapsible, CollapsibleContent, CollapsibleTrigger};
 #[cfg(not(feature = "desktop"))]
@@ -307,6 +307,7 @@ pub fn CliForm() -> Element {
     let mut queue = state.queue;
     let mut editing_id = state.editing_id;
     let mut progress = state.progress;
+    let mut stopping = use_signal(|| false);
     let mut saving_log = use_signal(|| false);
 
     #[cfg(not(feature = "desktop"))]
@@ -324,7 +325,8 @@ pub fn CliForm() -> Element {
             config.set(cfg);
         }
         match storage::load_queue() {
-            Ok(steps) => queue.set(steps),
+            Ok(Some(steps)) => queue.set(steps),
+            Ok(None) => {}
             Err(error) => output
                 .write()
                 .append(&format!("Unable to restore saved queue: {error}")),
@@ -465,8 +467,12 @@ pub fn CliForm() -> Element {
                         Ok(status) => {
                             output.write().apply_output(&status.output);
                             progress.set(status.steps);
+                            if status.stopping {
+                                stopping.set(true);
+                            }
                             if !status.running {
                                 running.set(false);
+                                stopping.set(false);
                                 job_id.set(None);
                                 break;
                             }
@@ -495,6 +501,7 @@ pub fn CliForm() -> Element {
         }
 
         running.set(true);
+        stopping.set(false);
         progress.set(Vec::new());
         output.write().start_job("Starting workflow queue...");
 
@@ -506,6 +513,35 @@ pub fn CliForm() -> Element {
                 Err(e) => {
                     output.write().append(&format!("Failed to start job: {e}"));
                     running.set(false);
+                    stopping.set(false);
+                }
+            }
+        });
+    };
+
+    let stop_run = move |_| {
+        if !*running.read() || *stopping.read() {
+            return;
+        }
+        let Some(id) = job_id.read().clone() else {
+            return;
+        };
+        stopping.set(true);
+        spawn(async move {
+            let result = stop_job(id.clone()).await;
+            // A completed run may already have been replaced by a new one.
+            if job_id.read().as_ref() != Some(&id) {
+                return;
+            }
+            match result {
+                Ok(()) => output
+                    .write()
+                    .append("Stop requested. Waiting for the workflow to stop."),
+                Err(error) => {
+                    stopping.set(false);
+                    output
+                        .write()
+                        .append(&format!("Unable to stop workflow: {error}"));
                 }
             }
         });
@@ -780,9 +816,9 @@ pub fn CliForm() -> Element {
                 style: "max-height: 45%; flex-shrink: 0;",
                 h2 { class: PANEL_TITLE_CLASS, "Steps in queue ({steps.len()})" }
                 p { class: "text-sm mb-2 dark:text-gray-200",
-                    "Steps run in order. The queue stops if a step fails. Save queue to keep this order and these settings after reopening."
+                    "Steps run in order and stop on failure. Stop ends the active workflow and skips the remaining steps. Save queue keeps this order and these settings; Load queue restores the last save."
                 }
-                div { class: "flex gap-2 mb-2",
+                div { class: "flex gap-2 mb-2", style: "flex-wrap: wrap;",
                     button {
                         r#type: "button",
                         class: "py-2 px-4 bg-blue-600 text-white rounded disabled:opacity-50",
@@ -792,15 +828,44 @@ pub fn CliForm() -> Element {
                     }
                     button {
                         r#type: "button",
+                        class: "py-2 px-4 text-white rounded disabled:opacity-50",
+                        style: "background-color: #dc2626;",
+                        disabled: !*running.read() || job_id.read().is_none() || *stopping.read(),
+                        onclick: stop_run,
+                        if *stopping.read() { "Stopping..." } else { "Stop" }
+                    }
+                    button {
+                        r#type: "button",
                         class: "py-2 px-4 bg-gray-200 dark:bg-gray-700 dark:text-gray-100 rounded disabled:opacity-50",
                         disabled: *running.read(),
                         onclick: move |_| {
+                            if *running.read() { return; }
                             match storage::save_queue(&queue.read()) {
                                 Ok(()) => output.write().append("Queue order and settings saved."),
                                 Err(error) => output.write().append(&format!("Unable to save queue: {error}")),
                             }
                         },
                         "Save queue"
+                    }
+                    button {
+                        r#type: "button",
+                        class: "py-2 px-4 bg-gray-200 dark:bg-gray-700 dark:text-gray-100 rounded disabled:opacity-50",
+                        disabled: *running.read(),
+                        onclick: move |_| {
+                            if *running.read() { return; }
+                            match storage::load_queue() {
+                                Ok(Some(steps)) => {
+                                    let count = steps.len();
+                                    queue.set(steps);
+                                    editing_id.set(None);
+                                    progress.set(Vec::new());
+                                    output.write().append(&format!("Loaded saved queue ({count} steps)."));
+                                }
+                                Ok(None) => output.write().append("No saved queue found. Save queue before loading."),
+                                Err(error) => output.write().append(&format!("Unable to load queue: {error}")),
+                            }
+                        },
+                        "Load queue"
                     }
                 }
                 if steps.is_empty() {

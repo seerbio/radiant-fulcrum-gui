@@ -2,21 +2,36 @@
 
 Base branch: `main`. Implementation branch: `feat/pfizer-workflow-queue`.
 Jira: [PF-107](https://seerbio.atlassian.net/browse/PF-107), under epic PF-16;
-subtasks PF-108–PF-111. All remain **In Progress** for review.
+subtasks PF-108–PF-111, [PF-112 Stop](https://seerbio.atlassian.net/browse/PF-112),
+and [PF-113 Load queue](https://seerbio.atlassian.net/browse/PF-113).
+All remain **In Progress**, assigned to Iman Mohtashemi, for review.
 
 ## Feasibility and behavior
 
 The baseline Rust/Dioxus desktop and web GUI launches one Docker workflow from a `RunConfig`.
 The queue retains a complete, independent configuration snapshot per step and reuses that runner.
-This supports Pfizer's eight requested features without changing scientific workflow algorithms.
+This supports Pfizer's original eight requested features and the additional **Stop** and
+**Load queue** actions without changing scientific workflow algorithms.
 
 The desktop/server owns sequential execution. A failed step stops the queue and leaves later steps
 **Skipped**. Editing and conflicting run controls are locked while the page monitors an active run.
 The original **Run** action remains available for a single configuration.
 
+**Stop** requests cancellation of either a queue or a single Run. The backend terminates
+the active named Docker container, marks the active step **Cancelled**, and marks later steps
+**Skipped**. Stop changes to **Stopping...**, and conflicting controls remain locked until
+the backend confirms the workflow has stopped. A stopped job has exit code 130. Killing only
+the attached Docker command does not count as stopping its container.
+
 **Save queue** explicitly saves configurations and order, not running jobs or progress. Desktop
 storage uses the application configuration directory; browser storage uses local storage and is
-loaded after hydration. A running backend queue continues when the browser leaves or refreshes the
+loaded after hydration. **Load queue** restores the most recent explicit save without restarting
+the application, including all step identities and settings. Successful loading clears the editing
+selection and displayed step progress. A missing or invalid save reports an error and preserves
+the current queue and unsubmitted editor. Loading an explicitly saved empty queue clears the queue.
+Save and Load are disabled while a job is active.
+
+A running backend queue continues when the browser leaves or refreshes the
 page, but the refreshed page does not reconnect to its live job monitor. Check that the previous
 run has finished before starting another after a refresh.
 
@@ -35,10 +50,13 @@ Docker shim for sequencing and failure cases so test execution does not process 
 | Q06 | Clear log | Clear while running, allow another poll and new output | Old text stays cleared; only new output appears | `log::tests::clear_during_polling_never_restores_old_output` |
 | Q07 | Save log | Export after a multi-step run; inspect the `.log` file | File equals displayed text, including step boundaries and errors; Unicode is preserved | Console assembly tests; desktop dialog/browser download require GUI checks |
 | Q08 | Save queue order | Reorder B, A, C; Save queue; restart or reload | Same order, identities, paths, mode, and every option restore | `storage::tests::queue_round_trip_preserves_order_and_every_setting`; `queue_file_round_trip_replaces_saved_order_and_allows_clearing` |
+| Q09 | Load queue | Save B, A, C; update, reorder, and delete current steps; start an unsubmitted edit; click Load queue | Exact saved order, identities, and settings return without a page reload; editing selection and old step progress clear | Browser `Q09`; completed-progress reset also covered by browser `Q04-Q06-Q07` |
+| Q10 | Stop | Run A, B; stop while A is active and hold container removal pending | Stop becomes Stopping; controls stay locked until actual container termination; A becomes Cancelled, B becomes Skipped and never starts | Browser `Q10` with independent simulated container worker and gated removal |
 
 The [browser smoke suite](../tests/browser/README.md) exercises these actions against the actual web
 GUI and HTTP endpoints, including downloaded log bytes and saved queue restoration. It uses a
-guarded Docker shim and records start/end events; see its README for setup and commands.
+guarded Docker shim and records start/end and actual simulated container termination events;
+see its README for setup and commands.
 
 ## Failure and regression cases
 
@@ -58,6 +76,10 @@ guarded Docker shim and records start/end events; see its README for setup and c
 | R12 | Save, restart, edit, save again on Windows/macOS/Linux | Existing queue file is replaced correctly and edited settings restore | Native platform manual check; storage file tests |
 | R13 | Save in a browser, reload, inspect after hydration | No hydration error; saved configuration/order restore | Browser GUI check |
 | R14 | Start a slow queue, leave or refresh the browser | Backend continues sequentially; no live-monitor reconnection is assumed | Controlled backend test and documented limitation |
+| R15 | Corrupt or remove the saved snapshot while a queue and an unsubmitted edit are present; click Load queue | Useful error; current queue, editing selection, and form values are preserved | Browser `R15` tests both malformed and missing storage |
+| R16 | Load an explicitly saved empty queue while editing a nonempty queue | Queue becomes empty, selection clears, and Run queue is disabled | Browser `R16`; native missing-versus-empty storage regression test |
+| R17 | Use original single Run, then Stop while its container is active | Single workflow actually terminates; queue configurations remain unchanged; controls unlock after termination | Browser `R17` |
+| R18 | Make the Docker CLI fail while its independently running container remains alive | Backend removes the container before unlocking; failed step is Failed, later steps are Skipped and never launched | Browser `R18` with detached simulated worker |
 
 ## Validation commands and evidence
 
@@ -66,36 +88,46 @@ Run from the repository root with Rust and required Linux desktop libraries inst
 ```bash
 rustfmt --edition 2021 --config skip_children=true --check \
   src/components/cli_form.rs src/main.rs src/queue.rs src/types.rs \
-  src/server_fns.rs src/storage.rs src/log.rs
+  src/server_fns.rs src/storage.rs src/log.rs src/runner.rs
 cargo test --locked
 cargo test --locked --no-default-features --features server
+# Requires a running Docker daemon and a locally cached ubuntu:latest image:
+cargo test --locked real_docker_cancellation_stops_and_removes_the_container -- --ignored
 cargo check --locked --target wasm32-unknown-unknown --no-default-features --features web
 dx build --desktop --locked
 dx build --web --force-sequential true --locked
 ```
 
-The following checks were run on Linux, including a browser session using a controlled Docker shim
-for queue success, failure, logs, persistence, and single Run.
+The following checks passed on Linux for the Stop/Load revision. The browser suite exercised
+all fifteen cases against the rebuilt web client and server with the guarded Docker shim.
 The formatting command checks the changed Rust files. Repository-wide `cargo fmt --all -- --check`
 also reports formatting differences in preexisting, untouched files.
 
 | Validation | Result |
 | --- | --- |
 | Changed Rust files formatting | Passed with the `rustfmt` command above; repository-wide formatting has preexisting differences |
-| Desktop Rust tests | Passed: `cargo test --locked` — 30 passed, 0 failed |
-| Server Rust tests | Passed: `cargo test --locked --no-default-features --features server` — 30 passed, 0 failed |
+| Desktop Rust tests | Passed: `cargo test --locked` — 39 passed, 0 failed, 1 opt-in Docker test ignored |
+| Server Rust tests | Passed: `cargo test --locked --no-default-features --features server` — 39 passed, 0 failed, 1 opt-in Docker test ignored |
+| Actual Docker cancellation | Passed separately: the opt-in cancellation test started a real container, stopped it, and verified removal — 1 passed |
 | Wasm client compilation | Passed as part of `dx build --web`; the separate `cargo check` command was not run |
 | Web Dioxus build | Passed: `dx build --web --force-sequential true --locked` built wasm client and fullstack server |
 | Desktop Dioxus build | Passed: `dx build --desktop --locked` produced the Linux desktop application |
-| Controlled browser queue success/failure and single Run | Passed: all nine browser cases on the final build; no browser page errors; 12 start/end event records for three successful queue steps, two failure-path steps, and one single Run |
+| Native Linux startup/layout | Passed: rebuilt desktop application rendered Stop and Load queue controls under Xvfb with no application log errors |
+| Controlled browser queue success/failure and single Run | Passed: all 15 browser cases, no browser page errors; original execution, failure/skip behavior, and single Run remain covered |
 | Browser log export/clear and queue restore | Passed in the same browser suite, including exact downloaded log bytes, live Clear log, saved order/settings restoration, and corrupt storage |
+| Explicit Load queue | Passed: exact saved IDs, order, and every setting restore after unsaved updates/reordering/deletion; missing/corrupt saves preserve queue and editor; saved empty queue loads; completed progress clears |
+| Browser Stop and detached-client cleanup | Passed: queue Stop, single Run Stop, and failed attached CLI all terminate the independent simulated container worker; controls remain locked until confirmation; later queued steps never start |
 | Windows/macOS native dialogs and persistence | CI/manual checks required |
 | Actual Radiant/Fulcrum scientific outputs | Outside this change's validation scope |
 
 The browser run records its cases, screenshots, event timestamps, and downloaded log in
-`test-results/browser/` (ignored generated output). Its `results.json` reports nine passed cases
-and an empty `pageErrors` list. The queue layout was also checked visually.
+`test-results/browser/` (ignored generated output). The final `results.json` reports fifteen passed
+cases and an empty `pageErrors` list. Its 24 recorded events contain nine workflow starts, six
+normal completions, and three ordered `remove-request` / `container-terminated` /
+`container-removed` sequences for queue Stop, single Run Stop, and attached-client failure.
+Each cancellation case proved that the attached Docker CLI was already gone while the worker
+remained alive behind a controlled removal gate, and that the later queue step never launched.
 
-On Windows, Intel/ARM macOS, and Linux, repeat Q01–Q08 and R04/R10–R13 using native file selection
+On Windows, Intel/ARM macOS, and Linux, repeat Q01–Q10 and R04/R10–R13/R15–R18 using native file selection
 and save dialogs. Check paths containing spaces and Unicode. CI builds supplement these interaction
 checks; compilation alone does not validate native dialogs or Docker installation behavior.

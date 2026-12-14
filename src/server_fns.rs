@@ -13,6 +13,7 @@ pub enum StepStatus {
     Running,
     Completed,
     Failed,
+    Cancelled,
     Skipped,
 }
 
@@ -26,6 +27,7 @@ pub struct StepProgress {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct JobStatus {
     pub running: bool,
+    pub stopping: bool,
     pub output: String,
     pub exit_code: Option<i32>,
     pub steps: Vec<StepProgress>,
@@ -40,7 +42,12 @@ mod shared_impl {
     use std::sync::Arc;
     use tokio::sync::Mutex;
 
-    type JobState = Arc<Mutex<JobStatus>>;
+    struct Job {
+        status: Mutex<JobStatus>,
+        cancellation: crate::runner::CancellationToken,
+    }
+
+    type JobState = Arc<Job>;
     static JOBS: Lazy<Mutex<HashMap<String, JobState>>> = Lazy::new(|| Mutex::new(HashMap::new()));
 
     pub async fn start_radiant_fulcrum_impl<F>(
@@ -60,8 +67,8 @@ mod shared_impl {
     where
         F: FnOnce(Box<dyn FnOnce() + Send>) + Send + 'static,
     {
-        start_workflow_queue_with_runner(steps, spawn_fn, |config, on_output| {
-            crate::runner::run_radiant_fulcrum(config, on_output)
+        start_workflow_queue_with_runner(steps, spawn_fn, |config, cancellation, on_output| {
+            crate::runner::run_radiant_fulcrum(config, cancellation, on_output)
         })
         .await
     }
@@ -75,23 +82,33 @@ mod shared_impl {
     ) -> Result<RunResult, String>
     where
         F: FnOnce(Box<dyn FnOnce() + Send>) + Send + 'static,
-        R: FnMut(RunConfig, &mut dyn FnMut(&str)) -> io::Result<i32> + Send + 'static,
+        R: FnMut(
+                RunConfig,
+                &crate::runner::CancellationToken,
+                &mut dyn FnMut(&str),
+            ) -> io::Result<i32>
+            + Send
+            + 'static,
     {
         crate::queue::validate_queue(&steps)?;
         let job_id = uuid::Uuid::new_v4().to_string();
-        let state = Arc::new(Mutex::new(JobStatus {
-            running: true,
-            output: String::new(),
-            exit_code: None,
-            steps: steps
-                .iter()
-                .map(|step| StepProgress {
-                    id: step.id.clone(),
-                    status: StepStatus::Pending,
-                    exit_code: None,
-                })
-                .collect(),
-        }));
+        let state = Arc::new(Job {
+            cancellation: crate::runner::CancellationToken::default(),
+            status: Mutex::new(JobStatus {
+                running: true,
+                stopping: false,
+                output: String::new(),
+                exit_code: None,
+                steps: steps
+                    .iter()
+                    .map(|step| StepProgress {
+                        id: step.id.clone(),
+                        status: StepStatus::Pending,
+                        exit_code: None,
+                    })
+                    .collect(),
+            }),
+        });
         JOBS.lock().await.insert(job_id.clone(), state.clone());
         spawn_fn(Box::new(move || execute_queue(steps, state, runner)));
         Ok(RunResult { job_id })
@@ -106,27 +123,62 @@ mod shared_impl {
 
     fn with_status<T>(state: &JobState, update: impl FnOnce(&mut JobStatus) -> T) -> T {
         futures_lite::future::block_on(async {
-            let mut status = state.lock().await;
+            let mut status = state.status.lock().await;
             update(&mut status)
         })
     }
 
+    fn finish_cancelled(status: &mut JobStatus) {
+        for step in &mut status.steps {
+            match step.status {
+                StepStatus::Running => {
+                    step.status = StepStatus::Cancelled;
+                    step.exit_code = Some(130);
+                }
+                StepStatus::Pending => step.status = StepStatus::Skipped,
+                _ => {}
+            }
+        }
+        status.exit_code = Some(130);
+        status.running = false;
+        status.stopping = false;
+        append_line(
+            &mut status.output,
+            "--- Queue stopped by user. Remaining steps skipped. ---",
+        );
+    }
+
     fn execute_queue<R>(steps: Vec<QueueStep>, state: JobState, mut runner: R)
     where
-        R: FnMut(RunConfig, &mut dyn FnMut(&str)) -> io::Result<i32>,
+        R: FnMut(
+            RunConfig,
+            &crate::runner::CancellationToken,
+            &mut dyn FnMut(&str),
+        ) -> io::Result<i32>,
     {
         let total = steps.len();
         for (index, step) in steps.into_iter().enumerate() {
-            with_status(&state, |status| {
+            // Stop and transition-to-running share the status lock, so a stop
+            // between steps cannot accidentally launch the next workflow.
+            let should_run = with_status(&state, |status| {
+                if state.cancellation.is_cancelled() {
+                    finish_cancelled(status);
+                    return false;
+                }
                 status.steps[index].status = StepStatus::Running;
                 append_line(
                     &mut status.output,
                     &format!("--- Step {}/{} [{}] ---", index + 1, total, step.id),
                 );
+                true
             });
-            // A runner panic must not strand the queue as running.
+            if !should_run {
+                break;
+            }
+            // A runner panic must not strand the queue as running. The runner
+            // also owns a process guard that stops its container when unwinding.
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                runner(step.config, &mut |line| {
+                runner(step.config, &state.cancellation, &mut |line| {
                     with_status(&state, |status| append_line(&mut status.output, line));
                 })
             }))
@@ -139,7 +191,11 @@ mod shared_impl {
                 Err(io::Error::other(format!("Runner panicked: {message}")))
             });
             let code = result.as_ref().copied().unwrap_or(-1);
-            with_status(&state, |status| {
+            let continue_queue = with_status(&state, |status| {
+                if state.cancellation.is_cancelled() {
+                    finish_cancelled(status);
+                    return false;
+                }
                 status.steps[index].status = if code == 0 {
                     StepStatus::Completed
                 } else {
@@ -180,11 +236,31 @@ mod shared_impl {
                         &format!("--- Queue finished with exit code {} ---", code),
                     );
                 }
+                code == 0
             });
-            if code != 0 {
+            if !continue_queue {
                 break;
             }
         }
+    }
+
+    pub async fn stop_job_impl(job_id: String) -> Result<(), String> {
+        let state = JOBS
+            .lock()
+            .await
+            .get(&job_id)
+            .cloned()
+            .ok_or_else(|| "Job not found".to_string())?;
+        let mut status = state.status.lock().await;
+        if status.running && !status.stopping {
+            status.stopping = true;
+            state.cancellation.cancel();
+            append_line(
+                &mut status.output,
+                "--- Stop requested; stopping the active workflow. ---",
+            );
+        }
+        Ok(())
     }
 
     pub async fn get_job_status_impl(job_id: String) -> Result<JobStatus, String> {
@@ -194,7 +270,7 @@ mod shared_impl {
             .get(&job_id)
             .cloned()
             .ok_or_else(|| "Job not found".to_string())?;
-        let status = state.lock().await.clone();
+        let status = state.status.lock().await.clone();
         Ok(status)
     }
 
@@ -224,7 +300,7 @@ mod shared_impl {
                 let result = start_workflow_queue_with_runner(
                     submitted,
                     |task| task(),
-                    move |config, on_output| {
+                    move |config, _, on_output| {
                         assert_eq!(captured_active.fetch_add(1, Ordering::SeqCst), 0);
                         captured_calls.lock().unwrap().push(config.library.clone());
                         on_output(&format!("output from {}", config.library));
@@ -268,7 +344,7 @@ mod shared_impl {
                 let result = start_workflow_queue_with_runner(
                     steps(),
                     |task| task(),
-                    move |_, _| {
+                    move |_, _, _| {
                         let call = captured.fetch_add(1, Ordering::SeqCst);
                         Ok(if call == 0 { 0 } else { 17 })
                     },
@@ -305,7 +381,7 @@ mod shared_impl {
                 let result = start_workflow_queue_with_runner(
                     steps(),
                     |task| task(),
-                    move |_, _| {
+                    move |_, _, _| {
                         captured.fetch_add(1, Ordering::SeqCst);
                         Err(io::Error::new(
                             io::ErrorKind::NotFound,
@@ -331,7 +407,7 @@ mod shared_impl {
                 let result = start_workflow_queue_with_runner(
                     steps(),
                     |task| task(),
-                    |_, _| panic!("unexpected runner failure"),
+                    |_, _, _| panic!("unexpected runner failure"),
                 )
                 .await
                 .unwrap();
@@ -357,7 +433,7 @@ mod shared_impl {
                 let result = start_workflow_queue_with_runner(
                     submitted.clone(),
                     move |task| *captured_task.lock().unwrap() = Some(task),
-                    move |config, _| {
+                    move |config, _, _| {
                         captured_calls.lock().unwrap().push(config.library);
                         Ok(0)
                     },
@@ -396,7 +472,7 @@ mod shared_impl {
                 let result = start_workflow_queue_with_runner(
                     steps(),
                     move |task| *captured_task.lock().unwrap() = Some(task),
-                    move |_, on_output| {
+                    move |_, _, on_output| {
                         if first {
                             first = false;
                             on_output("still processing");
@@ -430,12 +506,160 @@ mod shared_impl {
         }
 
         #[test]
+        fn stop_before_execution_skips_every_step_without_starting_a_process() {
+            futures_lite::future::block_on(async {
+                let pending_task = Arc::new(StdMutex::new(None));
+                let captured_task = pending_task.clone();
+                let result = start_workflow_queue_with_runner(
+                    steps(),
+                    move |task| *captured_task.lock().unwrap() = Some(task),
+                    |_, _, _| panic!("a stopped queue must not invoke its runner"),
+                )
+                .await
+                .unwrap();
+                stop_job_impl(result.job_id.clone()).await.unwrap();
+                stop_job_impl(result.job_id.clone()).await.unwrap();
+                let stopping = get_job_status_impl(result.job_id.clone()).await.unwrap();
+                assert!(stopping.running);
+                assert!(stopping.stopping);
+                assert_eq!(stopping.output.matches("Stop requested;").count(), 1);
+                pending_task.lock().unwrap().take().unwrap()();
+                let stopped = get_job_status_impl(result.job_id).await.unwrap();
+                assert!(!stopped.running);
+                assert!(!stopped.stopping);
+                assert_eq!(stopped.exit_code, Some(130));
+                assert!(stopped
+                    .steps
+                    .iter()
+                    .all(|step| step.status == StepStatus::Skipped));
+            });
+        }
+
+        #[test]
+        fn stop_during_a_step_waits_for_runner_cleanup_and_never_runs_later_steps() {
+            futures_lite::future::block_on(async {
+                let pending_task = Arc::new(StdMutex::new(None));
+                let captured_task = pending_task.clone();
+                let (started_tx, started_rx) = std::sync::mpsc::channel();
+                let (cleanup_tx, cleanup_rx) = std::sync::mpsc::channel();
+                let (finish_tx, finish_rx) = std::sync::mpsc::channel();
+                let calls = Arc::new(AtomicUsize::new(0));
+                let captured_calls = calls.clone();
+                let result = start_workflow_queue_with_runner(
+                    steps(),
+                    move |task| *captured_task.lock().unwrap() = Some(task),
+                    move |_, cancellation, _| {
+                        captured_calls.fetch_add(1, Ordering::SeqCst);
+                        started_tx.send(()).unwrap();
+                        let deadline =
+                            std::time::Instant::now() + std::time::Duration::from_secs(5);
+                        while !cancellation.is_cancelled() {
+                            assert!(std::time::Instant::now() < deadline);
+                            std::thread::sleep(std::time::Duration::from_millis(5));
+                        }
+                        cleanup_tx.send(()).unwrap();
+                        finish_rx
+                            .recv_timeout(std::time::Duration::from_secs(5))
+                            .unwrap();
+                        Err(io::Error::new(
+                            io::ErrorKind::Interrupted,
+                            "container stopped",
+                        ))
+                    },
+                )
+                .await
+                .unwrap();
+                let task = pending_task.lock().unwrap().take().unwrap();
+                let worker = std::thread::spawn(task);
+                started_rx
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap();
+                stop_job_impl(result.job_id.clone()).await.unwrap();
+                cleanup_rx
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap();
+                let stopping = get_job_status_impl(result.job_id.clone()).await.unwrap();
+                assert!(stopping.running, "cleanup is still in progress");
+                assert!(stopping.stopping);
+                assert_eq!(stopping.steps[0].status, StepStatus::Running);
+                assert_eq!(stopping.exit_code, None);
+                finish_tx.send(()).unwrap();
+                worker.join().unwrap();
+                let stopped = get_job_status_impl(result.job_id.clone()).await.unwrap();
+                assert!(!stopped.running);
+                assert!(!stopped.stopping);
+                assert_eq!(stopped.exit_code, Some(130));
+                assert_eq!(stopped.steps[0].status, StepStatus::Cancelled);
+                assert_eq!(stopped.steps[0].exit_code, Some(130));
+                assert!(stopped.steps[1..]
+                    .iter()
+                    .all(|step| step.status == StepStatus::Skipped));
+                assert_eq!(calls.load(Ordering::SeqCst), 1);
+                assert!(stopped
+                    .output
+                    .ends_with("Queue stopped by user. Remaining steps skipped. ---"));
+                stop_job_impl(result.job_id.clone()).await.unwrap();
+                assert_eq!(get_job_status_impl(result.job_id).await.unwrap(), stopped);
+            });
+        }
+
+        #[test]
+        fn cancellation_at_a_step_boundary_preserves_completed_steps() {
+            futures_lite::future::block_on(async {
+                let pending_task = Arc::new(StdMutex::new(None));
+                let captured_task = pending_task.clone();
+                let result = start_workflow_queue_with_runner(
+                    steps(),
+                    move |task| *captured_task.lock().unwrap() = Some(task),
+                    |_, _, _| panic!("no further workflow may start"),
+                )
+                .await
+                .unwrap();
+                let state = JOBS.lock().await.get(&result.job_id).cloned().unwrap();
+                // Simulate the transaction boundary after a previous step was
+                // committed but before the next step transitions to Running.
+                with_status(&state, |status| {
+                    status.steps[0].status = StepStatus::Completed;
+                    status.steps[0].exit_code = Some(0);
+                });
+                stop_job_impl(result.job_id.clone()).await.unwrap();
+                pending_task.lock().unwrap().take().unwrap()();
+                let status = get_job_status_impl(result.job_id).await.unwrap();
+                assert_eq!(status.steps[0].status, StepStatus::Completed);
+                assert_eq!(status.steps[0].exit_code, Some(0));
+                assert!(status.steps[1..]
+                    .iter()
+                    .all(|step| step.status == StepStatus::Skipped));
+                assert!(!status.running);
+            });
+        }
+
+        #[test]
+        fn stopping_completed_jobs_is_a_noop_and_unknown_jobs_error() {
+            futures_lite::future::block_on(async {
+                let result =
+                    start_workflow_queue_with_runner(steps(), |task| task(), |_, _, _| Ok(0))
+                        .await
+                        .unwrap();
+                let completed = get_job_status_impl(result.job_id.clone()).await.unwrap();
+                stop_job_impl(result.job_id.clone()).await.unwrap();
+                assert_eq!(get_job_status_impl(result.job_id).await.unwrap(), completed);
+                assert_eq!(
+                    stop_job_impl("missing-stop-job".to_string())
+                        .await
+                        .unwrap_err(),
+                    "Job not found"
+                );
+            });
+        }
+
+        #[test]
         fn invalid_queue_is_rejected_without_spawning_a_task() {
             futures_lite::future::block_on(async {
                 let result = start_workflow_queue_with_runner(
                     Vec::new(),
                     |_| panic!("invalid queue must not spawn"),
-                    |_, _| Ok(0),
+                    |_, _, _| Ok(0),
                 )
                 .await;
                 assert!(result.is_err());
@@ -444,7 +668,7 @@ mod shared_impl {
                 let result = start_workflow_queue_with_runner(
                     invalid,
                     |_| panic!("all steps must be validated before spawning"),
-                    |_, _| Ok(0),
+                    |_, _, _| Ok(0),
                 )
                 .await;
                 assert!(result.unwrap_err().contains("Step 3"));
@@ -563,6 +787,13 @@ mod fullstack_impl {
     }
 
     #[server]
+    pub async fn stop_job(job_id: String) -> Result<(), ServerFnError> {
+        shared_impl::stop_job_impl(job_id)
+            .await
+            .map_err(ServerFnError::new)
+    }
+
+    #[server]
     pub async fn get_job_status(job_id: String) -> Result<JobStatus, ServerFnError> {
         shared_impl::get_job_status_impl(job_id)
             .await
@@ -594,4 +825,9 @@ pub async fn start_workflow_queue(steps: Vec<QueueStep>) -> Result<RunResult, St
 #[cfg(all(feature = "desktop", not(feature = "server"), not(feature = "web")))]
 pub async fn get_job_status(job_id: String) -> Result<JobStatus, String> {
     shared_impl::get_job_status_impl(job_id).await
+}
+
+#[cfg(all(feature = "desktop", not(feature = "server"), not(feature = "web")))]
+pub async fn stop_job(job_id: String) -> Result<(), String> {
+    shared_impl::stop_job_impl(job_id).await
 }

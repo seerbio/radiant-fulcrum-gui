@@ -34,10 +34,10 @@ mod queue_file {
     use std::io::ErrorKind;
     use std::path::Path;
 
-    pub(super) fn load_at(path: &Path) -> Result<Vec<QueueStep>, String> {
+    pub(super) fn load_at(path: &Path) -> Result<Option<Vec<QueueStep>>, String> {
         match fs::read_to_string(path) {
-            Ok(content) => decode_queue(&content),
-            Err(error) if error.kind() == ErrorKind::NotFound => Ok(Vec::new()),
+            Ok(content) => decode_queue(&content).map(Some),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
             Err(error) => Err(format!(
                 "Unable to load queue from {}: {error}",
                 path.display()
@@ -119,7 +119,7 @@ mod desktop_impl {
             .ok_or_else(|| "Unable to find the queue storage directory".to_string())
     }
 
-    pub fn load_queue() -> Result<Vec<QueueStep>, String> {
+    pub fn load_queue() -> Result<Option<Vec<QueueStep>>, String> {
         queue_file::load_at(&queue_path()?)
     }
 
@@ -162,13 +162,13 @@ mod web_impl {
             .ok_or_else(|| "Browser queue storage is unavailable".to_string())
     }
 
-    pub fn load_queue() -> Result<Vec<QueueStep>, String> {
+    pub fn load_queue() -> Result<Option<Vec<QueueStep>>, String> {
         match queue_storage()?
             .get_item(QUEUE_STORAGE_KEY)
             .map_err(|error| format!("Unable to load queue from browser storage: {error:?}"))?
         {
-            Some(content) => decode_queue(&content),
-            None => Ok(Vec::new()),
+            Some(content) => decode_queue(&content).map(Some),
+            None => Ok(None),
         }
     }
 
@@ -190,8 +190,8 @@ mod server_impl {
 
     pub fn save(_last_files: &LastFiles) {}
 
-    pub fn load_queue() -> Result<Vec<QueueStep>, String> {
-        Ok(Vec::new())
+    pub fn load_queue() -> Result<Option<Vec<QueueStep>>, String> {
+        Ok(None)
     }
 
     pub fn save_queue(_steps: &[QueueStep]) -> Result<(), String> {
@@ -280,17 +280,31 @@ mod tests {
     }
 
     #[test]
+    fn queue_file_distinguishes_missing_save_from_saved_empty_queue() {
+        let path = temporary_path();
+        assert_eq!(queue_file::load_at(&path).unwrap(), None);
+        assert!(!path.exists());
+
+        queue_file::save_at(&path, &[]).unwrap();
+        assert_eq!(queue_file::load_at(&path).unwrap(), Some(Vec::new()));
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
     fn queue_file_round_trip_replaces_saved_order_and_allows_clearing() {
         let path = temporary_path();
         let first = step("first", SearchMode::Mbr);
         let second = step("second", SearchMode::LibraryFree);
-        assert!(queue_file::load_at(&path).unwrap().is_empty());
+        assert_eq!(queue_file::load_at(&path).unwrap(), None);
 
         queue_file::save_at(&path, &[first.clone(), second.clone()]).unwrap();
         queue_file::save_at(&path, &[second.clone(), first.clone()]).unwrap();
-        assert_eq!(queue_file::load_at(&path).unwrap(), vec![second, first]);
+        assert_eq!(
+            queue_file::load_at(&path).unwrap(),
+            Some(vec![second, first])
+        );
         queue_file::save_at(&path, &[]).unwrap();
-        assert!(queue_file::load_at(&path).unwrap().is_empty());
+        assert_eq!(queue_file::load_at(&path).unwrap(), Some(Vec::new()));
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
@@ -303,7 +317,7 @@ mod tests {
         invalid.config.library.clear();
 
         assert!(queue_file::save_at(&path, &[invalid]).is_err());
-        assert_eq!(queue_file::load_at(&path).unwrap(), vec![original]);
+        assert_eq!(queue_file::load_at(&path).unwrap(), Some(vec![original]));
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 

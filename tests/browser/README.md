@@ -43,13 +43,29 @@ Docker resolution and confirms simulation markers in the displayed workflow log.
 
 The suite covers required-field validation, numbered restored steps, independent
 configuration snapshots, explicit updates, deletion during editing, move
-boundaries, queue save/reload, sequential execution, duplicate-click prevention,
-disabled mutation controls, Clear log during execution, exact downloaded log
-bytes, failure/skip behavior, the original single-workflow Run button, and corrupt
-browser storage. Workflow execution takes about 3.5 seconds per simulated step.
+boundaries, queue save/reload, explicit **Load queue** after unsaved changes,
+missing/corrupt saves without losing the queue or editor, loading an explicitly
+saved empty queue, sequential execution, duplicate-click prevention, disabled
+mutation controls, Clear log during execution, exact downloaded log bytes,
+failure/skip behavior, the original single-workflow Run button, and corrupt
+browser storage.
+
+The fifteen scenarios include **Stop** for both a queue and a single Run.
+The shim starts a separate simulated container worker that survives termination
+of its Docker CLI process. A controlled removal gate lets the harness verify
+that editing and Load queue stay disabled while termination is pending. The
+harness then releases the gate and requires actual worker termination and
+container removal before the UI unlocks; later queued workflows must never
+start. This verifies container cancellation rather than just killing the CLI.
+An additional failure scenario disconnects the Docker CLI while its simulated
+container remains alive and verifies cleanup before the queue unlocks.
+Normal workflow execution takes about 3.5 seconds per simulated step.
 
 Screenshots, the JSON result report, the downloaded console log, and recorded
-start/end events are written to the ignored `test-results/browser/` directory.
+start/end and container-termination events are written to the ignored
+`test-results/browser/` directory. Simulated container state is stored beside
+`QUEUE_TEST_EVENTS` in a `.containers` directory. Use a dedicated event path for
+each concurrent test run.
 A failing case saves the visible page text and exits nonzero. The harness waits
 up to 120 seconds for the local HTTP server to become ready.
 

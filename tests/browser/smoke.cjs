@@ -103,6 +103,14 @@ function verifySequential(recorded, names, exitCodes = names.map(() => 0)) {
   }
 }
 
+function releaseStopGates() {
+  for (const event of events()) {
+    if (event.release_gate && fs.existsSync(event.release_gate.replace(/\.release$/, '.json'))) {
+      fs.writeFileSync(event.release_gate, '');
+    }
+  }
+}
+
 async function main() {
   assert.equal(process.env.QUEUE_BROWSER_TEST, '1',
     'Set QUEUE_BROWSER_TEST=1 for both this harness and the controlled app server.');
@@ -166,6 +174,56 @@ async function main() {
       await expect(rows.nth(index)).toContainText(expected[index].config.results_dir);
     }
   };
+  const recordedEvent = async (eventName, stepName, offset) => {
+    await expect.poll(() => events().slice(offset).some(event =>
+      event.event === eventName && event.step === `${stepName}.tsv`),
+    { message: `Wait for the simulated container event ${eventName} for ${stepName}.` }).toBe(true);
+    return events().slice(offset).find(event =>
+      event.event === eventName && event.step === `${stepName}.tsv`);
+  };
+  const stopActive = async (stepName, offset) => {
+    await expect(output).toContainText(`${marker} start ${stepName}.tsv`);
+    await expect(button('Stop')).toBeEnabled();
+    await button('Stop').click();
+    const removal = await recordedEvent('remove-request', stepName, offset);
+    try {
+      assert.ok(removal.release_gate, 'The container removal must wait for the browser gate.');
+      await expect(button('Stopping...')).toBeDisabled();
+      for (const name of ['Load queue', 'Save queue', 'Add to queue']) {
+        await expect(button(name)).toBeDisabled();
+      }
+      await expect(page.locator('form button[type="submit"]')).toBeDisabled();
+      await expect(page.locator('section button').first()).toBeDisabled();
+      await expect(rows.locator('button:not([disabled])')).toHaveCount(0);
+      assert.ok(!events().slice(offset).some(event => event.event === 'container-terminated'),
+        'The simulated container must still be alive while stopping controls are locked.');
+      assert.doesNotThrow(() => process.kill(removal.worker_pid, 0),
+        'The independent container worker must remain alive until removal is released.');
+      const started = events().slice(offset).find(event => event.event === 'start');
+      assert.throws(() => process.kill(started.docker_cli_pid, 0), { code: 'ESRCH' },
+        'The Docker CLI must already be killed and reaped while its container remains alive.');
+    } finally {
+      fs.writeFileSync(removal.release_gate, '');
+    }
+    await expect(output).toContainText('Queue stopped by user. Remaining steps skipped.');
+    await expect(button('Run queue')).toBeEnabled();
+    await expect(button('Load queue')).toBeEnabled();
+    await expect(button('Add to queue')).toBeEnabled();
+    await expect(button('Edit step 1')).toBeEnabled();
+    await expect(button('Stop')).toBeDisabled();
+    const stoppedEvents = events().slice(offset);
+    assert.deepEqual(stoppedEvents.map(event => [event.event, event.step]), [
+      ['start', `${stepName}.tsv`],
+      ['remove-request', `${stepName}.tsv`],
+      ['container-terminated', `${stepName}.tsv`],
+      ['container-removed', `${stepName}.tsv`],
+    ], 'Stopping must terminate the separate container worker and prevent any later workflow launch.');
+    const started = stoppedEvents[0];
+    assert.notEqual(started.pid, removal.pid, 'Container workload and Docker cleanup use separate processes.');
+    assert.equal(removal.worker_pid, started.pid);
+    assert.equal(stoppedEvents[2].exit_code, 143);
+    for (const event of stoppedEvents) assert.equal(event.container, started.container);
+  };
   const check = async (id, title, task) => {
     const started = Date.now();
     const result = { id, title, status: 'running' };
@@ -200,6 +258,7 @@ async function main() {
       await expect(rows).toHaveCount(0);
       assert.equal(events().length, 0);
       await expect(button('Run queue')).toBeDisabled();
+      await expect(button('Stop')).toBeDisabled();
     });
 
     await check('Q01', 'Restored steps are numbered and Add takes an independent form snapshot', async () => {
@@ -301,6 +360,72 @@ async function main() {
       assert.deepEqual(await saveQueue(), ordered);
     });
 
+    await check('Q09', 'Load queue restores the last explicit save after edits, deletion, and reordering', async () => {
+      const original = [
+        step('load-A', { check_image_updates: true }),
+        step('load-B', { config: null, img: null, search_mode: 'LibraryFree', threads: '0' }),
+        step('load-C'),
+      ];
+      await seed(original);
+      await button('Move step 2 up').click();
+      const saved = [original[1], original[0], original[2]];
+      assert.deepEqual(await saveQueue(), saved);
+      await button('Edit step 1').click();
+      await namedInput('Library').fill('/tmp/radiant-browser-fixtures/unsaved-update.tsv');
+      await button('Update step').click();
+      await button('Move step 3 up').click();
+      await button('Delete step 3').click();
+      await button('Edit step 1').click();
+      await namedInput('Library').fill('/tmp/radiant-browser-fixtures/unsubmitted.tsv');
+      await expect(button('Update step')).toBeVisible();
+      await button('Load queue').click();
+      await expect(output).toContainText('Loaded saved queue (3 steps).');
+      await expect(button('Update step')).toHaveCount(0);
+      await expect(button('Cancel edit')).toHaveCount(0);
+      await rowOrder(saved);
+      assert.deepEqual(await saveQueue(), saved,
+        'Loading must recover every saved option and ID, not just the visible row labels.');
+    });
+
+    await check('R15', 'Invalid or missing saved queues preserve the current queue and unsubmitted editor', async () => {
+      const original = [step('load-current-A'), step('load-current-B')];
+      for (const saved of ['steps = [', null]) {
+        await seed(original);
+        await button('Edit step 2').click();
+        await namedInput('Library').fill('/tmp/radiant-browser-fixtures/keep-edit.tsv');
+        await page.evaluate(({ key, value }) => {
+          if (value === null) localStorage.removeItem(key);
+          else localStorage.setItem(key, value);
+        }, { key: queueKey, value: saved });
+        await button('Load queue').click();
+        await expect(output).toContainText(saved === null
+          ? 'No saved queue found. Save queue before loading.'
+          : 'Unable to load queue:');
+        await rowOrder(original);
+        await expect(button('Update step')).toBeVisible();
+        await expect(button('Cancel edit')).toBeVisible();
+        await expect(namedInput('Library')).toHaveValue('keep-edit.tsv');
+        assert.deepEqual(await saveQueue(), original);
+      }
+    });
+
+    await check('R16', 'An explicitly saved empty queue can be loaded and clears the editing selection', async () => {
+      await seed([step('load-clear')]);
+      await button('Edit step 1').click();
+      await button('Delete step 1').click();
+      assert.deepEqual(await saveQueue(), []);
+      await button('Add to queue').click();
+      await expect(rows).toHaveCount(1);
+      await button('Edit step 1').click();
+      await button('Load queue').click();
+      await expect(output).toContainText('Loaded saved queue (0 steps).');
+      await expect(rows).toHaveCount(0);
+      await expect(button('Update step')).toHaveCount(0);
+      await expect(button('Cancel edit')).toHaveCount(0);
+      await expect(button('Run queue')).toBeDisabled();
+      assert.deepEqual(await saveQueue(), []);
+    });
+
     await check('Q04-Q06-Q07', 'Queue runs once in order, locks controls, clears live output, and exports exact log bytes', async () => {
       const original = [step('A'), step('B'), step('C')];
       await seed(original);
@@ -310,7 +435,7 @@ async function main() {
       await button('Run queue').evaluate(element => { element.click(); element.click(); });
       await expect(page.locator('form button[type="submit"]')).toBeDisabled();
       await expect(page.locator('section button').first()).toBeDisabled();
-      for (const name of ['Add to queue', 'Save queue', 'Update step', 'Cancel edit', 'Edit step 1', 'Delete step 1', 'Move step 2 up']) {
+      for (const name of ['Add to queue', 'Save queue', 'Load queue', 'Update step', 'Cancel edit', 'Edit step 1', 'Delete step 1', 'Move step 2 up']) {
         await expect(button(name)).toBeDisabled();
       }
       await expect(output).toContainText(`${marker} start A.tsv`);
@@ -337,6 +462,21 @@ async function main() {
       await download.saveAs(target);
       assert.equal(fs.readFileSync(target, 'utf8'), visible);
       assert.deepEqual(await saveQueue(), original);
+      await button('Load queue').click();
+      for (let index = 0; index < 3; index += 1) {
+        await expect(rows.nth(index).getByRole('status')).toHaveText('Pending');
+      }
+    });
+
+    await check('Q10', 'Stop terminates the active container, skips remaining queue steps, and unlocks only after confirmation', async () => {
+      const original = [step('stop-queue'), step('must-not-start')];
+      await seed(original);
+      const offset = events().length;
+      await button('Run queue').click();
+      await stopActive('stop-queue', offset);
+      await expect(rows.nth(0).getByRole('status')).toHaveText('Cancelled');
+      await expect(rows.nth(1).getByRole('status')).toHaveText('Skipped');
+      assert.deepEqual(await saveQueue(), original);
     });
 
     await check('R02', 'A failed second step stops the queue and marks the final step skipped', async () => {
@@ -353,6 +493,25 @@ async function main() {
       assert.ok(!(await output.textContent()).includes(`${marker} start after.tsv`));
     });
 
+    await check('R18', 'A failed Docker CLI still terminates its detached container before unlocking the queue', async () => {
+      await seed([step('client-fail'), step('after-client-failure')]);
+      const offset = events().length;
+      await button('Run queue').click();
+      await expect(output).toContainText('Queue finished with exit code 23');
+      await expect(button('Run queue')).toBeEnabled();
+      await expect(rows.nth(0).getByRole('status')).toHaveText('Failed');
+      await expect(rows.nth(1).getByRole('status')).toHaveText('Skipped');
+      const recorded = events().slice(offset);
+      assert.deepEqual(recorded.map(event => [event.event, event.step]), [
+        ['start', 'client-fail.tsv'],
+        ['remove-request', 'client-fail.tsv'],
+        ['container-terminated', 'client-fail.tsv'],
+        ['container-removed', 'client-fail.tsv'],
+      ], 'CLI failure must not leave its container running or launch the next workflow.');
+      assert.equal(recorded[2].exit_code, 143);
+      assert.ok(recorded.every(event => event.container === recorded[0].container));
+    });
+
     await check('R11', 'Original Run executes the current form once and preserves all queued configurations', async () => {
       const original = [step('A'), step('B')];
       await seed(original);
@@ -365,6 +524,18 @@ async function main() {
       verifySequential(events().slice(eventOffset), ['single']);
       assert.deepEqual(await saveQueue(), original);
       await expect(rows).toHaveCount(2);
+    });
+
+    await check('R17', 'Stop also terminates an original single Run without changing the saved queue', async () => {
+      const original = [step('A'), step('B')];
+      await seed(original);
+      await button('Edit step 1').click();
+      await namedInput('Library').fill('/tmp/radiant-browser-fixtures/stop-single.tsv');
+      const offset = events().length;
+      await button('Run').click();
+      await stopActive('stop-single', offset);
+      await rowOrder(original);
+      assert.deepEqual(await saveQueue(), original);
     });
 
     await check('R08', 'Corrupt browser queue storage reports an error and leaves a usable empty queue', async () => {
@@ -383,6 +554,7 @@ async function main() {
     report.error = error.stack;
     throw error;
   } finally {
+    releaseStopGates();
     report.finishedAt = new Date().toISOString();
     report.events = events();
     fs.writeFileSync(path.join(resultsDirectory, 'results.json'), JSON.stringify(report, null, 2));
