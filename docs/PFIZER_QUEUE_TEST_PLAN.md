@@ -1,6 +1,6 @@
 # Pfizer workflow queue test plan
 
-Base branch: `pfizer`. Implementation branch: `feat/pfizer-workflow-queue`.
+Base branch: `main`. Implementation branch: `feat/pfizer-workflow-queue`.
 Jira: [PF-107](https://seerbio.atlassian.net/browse/PF-107), under epic PF-16;
 subtasks PF-108–PF-111. All remain **In Progress** for review.
 
