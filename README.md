@@ -20,6 +20,8 @@ Whether you're a bioinformatician or a biologist just getting started, this tool
 - **Cross-platform**: Works on Windows, macOS, and Linux
 - **Intuitive file browser**: Select input/output locations easily. Remembers your last-used library and FASTA
 - **Customizable CLI form**: Adjust workflow options without editing config files
+- **Workflow queue**: Prepare complete workflow configurations, edit and reorder steps, then run them sequentially
+- **Save queue and logs**: Restore saved queue settings and order, clear the console, and export execution logs
 - **Light/dark theme**: Pick what looks best to you
 - **Fast setup**: Get started in minutes
 - **Actively supported**: See our [discussions](https://github.com/seerbio/radiant-fulcrum-gui/discussions) and [issue tracker](https://github.com/seerbio/radiant-fulcrum-gui/issues)
@@ -33,6 +35,32 @@ Whether you're a bioinformatician or a biologist just getting started, this tool
 4. **Select your data**: Use the file browser to choose your input files and output location.
    All you need is MS data files (`mzML` format), a spectral library (predicted is best!) and a FASTA database.
 5. **Configure & Run**: Set up your parameters, hit "Run", and watch your analysis go!
+
+## Workflow queue
+
+Configure a workflow, then click **Add to queue** to capture its inputs and settings as a numbered step.
+Change the form and add more steps as needed. Later form changes do not change steps already in the queue.
+
+Click a step's **Edit** button to load its settings into the form, make your changes, then click **Update step**.
+Use **Delete**, **Up**, and **Down** to remove or reorder steps. Click **Run queue** to execute them in order.
+Each step shows its status. If a step fails, the queue stops and remaining steps show **Skipped**.
+Queue editing and conflicting runs are disabled during execution. **Run** still runs the current form as a single workflow.
+
+Click **Save queue** to retain the current order and all step settings for the next launch.
+Desktop saves use the application's configuration directory (`radiant-fulcrum-gui/queue.toml`);
+the browser uses local storage for the current site and restores it after the page loads.
+Changes are saved only when you click **Save queue**. Saving an empty queue clears the saved queue.
+Saved queues contain configuration, not running jobs or execution progress.
+
+The console combines workflow output and queue step messages. **Clear log** clears displayed history;
+new output continues to appear. **Save log** exports the displayed text as a `.log` file
+through a desktop save dialog or a browser download.
+
+In the web app, Docker runs on the server. A started queue continues if you leave or refresh the page,
+but the refreshed page does not reconnect its live job monitor. Keep the page open to track progress.
+After a refresh, confirm the previous run has finished before starting another.
+
+Feature test cases and validation scope are documented in [Pfizer queue test plan](docs/PFIZER_QUEUE_TEST_PLAN.md).
 
 ## 📚 Documentation & Help
 

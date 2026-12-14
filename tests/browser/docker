@@ -1,0 +1,64 @@
+#!/usr/bin/env python3
+"""Controlled Docker replacement for the queue browser smoke tests."""
+
+import json
+import os
+from pathlib import Path
+import sys
+import time
+
+
+MARKER = "[queue-browser-simulation]"
+
+
+def main():
+    if os.environ.get("QUEUE_BROWSER_TEST") != "1":
+        sys.exit("Browser Docker shim requires QUEUE_BROWSER_TEST=1.")
+    events_path = os.environ.get("QUEUE_TEST_EVENTS", "")
+    if not events_path or not Path(events_path).is_absolute():
+        sys.exit("Browser Docker shim requires an absolute QUEUE_TEST_EVENTS path.")
+    args = sys.argv[1:]
+    if args and args[0] == "pull":
+        print(f"{MARKER} image pull simulated", flush=True)
+        return 0
+    if "bash" in args and "-c" in args:
+        print(f"1.2.3 {MARKER}", flush=True)
+        return 0
+    if "radiant_fulcrum" not in args or "--library" not in args:
+        sys.exit(f"{MARKER} unexpected Docker arguments: {args!r}")
+
+    library = args[args.index("--library") + 1]
+    step = Path(library).name
+    failed = any(arg.endswith("fail.tsv") for arg in args)
+    code = 17 if failed else 0
+
+    def record(event):
+        payload = {
+            "event": event,
+            "step": step,
+            "time_ns": time.time_ns(),
+            "pid": os.getpid(),
+            "args": args,
+        }
+        if event == "end":
+            payload["exit_code"] = code
+        descriptor = os.open(events_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        try:
+            os.write(descriptor, (json.dumps(payload) + "\n").encode("utf-8"))
+        finally:
+            os.close(descriptor)
+
+    record("start")
+    print(f"{MARKER} start {step}", flush=True)
+    time.sleep(1.3)
+    print(f"{MARKER} progress {step} 🧬", flush=True)
+    time.sleep(2.2)
+    print(f"{MARKER} finish {step}", flush=True)
+    if failed:
+        print(f"{MARKER} simulated workflow failure", file=sys.stderr, flush=True)
+    record("end")
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())
