@@ -572,51 +572,102 @@ mod tests {
     #[cfg(unix)]
     impl MockDocker {
         fn new(gate_cleanup: bool) -> Self {
-            use std::os::unix::fs::PermissionsExt;
-
             let directory = std::env::temp_dir().join(container_name());
             fs::create_dir_all(&directory).unwrap();
             let executable = directory.join("docker");
-            fs::write(
+            // Never write an executable while other test threads fork. A child
+            // can inherit its writable descriptor until exec and make a
+            // simultaneous spawn fail with ETXTBSY on Linux. The checked-in
+            // fixture is immutable and $0 still identifies this test's state.
+            std::os::unix::fs::symlink(
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mock-docker.sh"),
                 &executable,
-                r#"#!/bin/sh
-state=${0%/*}
-case "$1" in
-    worker)
-        trap 'echo stopped > "$state/stopped"; exit 0' TERM INT
-        echo started > "$state/started"
-        while :; do sleep 0.02; done
-        ;;
-    run)
-        "$0" worker </dev/null &
-        echo "$!" > "$state/pid"
-        while [ ! -f "$state/started" ]; do sleep 0.01; done
-        echo "attached client exited"
-        exit "$2"
-        ;;
-    rm)
-        echo cleanup-started > "$state/cleanup-started"
-        if [ -f "$state/gate" ]; then
-            while [ ! -f "$state/allow-cleanup" ]; do sleep 0.01; done
-        fi
-        if [ ! -f "$state/stopped" ]; then
-            kill -TERM "$(cat "$state/pid")"
-            while [ ! -f "$state/stopped" ]; do sleep 0.01; done
-        fi
-        exit 0
-        ;;
-esac
-exit 2
-"#,
             )
             .unwrap();
-            fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
             if gate_cleanup {
                 fs::write(directory.join("gate"), "").unwrap();
             }
             Self {
                 directory,
                 executable,
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    struct MockRun {
+        directory: PathBuf,
+        cancellation: CancellationToken,
+        result: mpsc::Receiver<io::Result<i32>>,
+        worker: Option<thread::JoinHandle<()>>,
+    }
+
+    #[cfg(unix)]
+    impl MockRun {
+        fn start(docker: &MockDocker, exit_code: &str) -> Self {
+            let directory = docker.directory.clone();
+            let executable = docker.executable.clone();
+            let cancellation = CancellationToken::default();
+            let token = cancellation.clone();
+            let exit_code = exit_code.to_owned();
+            let (sender, result) = mpsc::channel();
+            let worker = thread::spawn(move || {
+                let result = run_command(
+                    &mut |_| {},
+                    Command::new(executable).args(["run", &exit_code]),
+                    &mut None,
+                    &token,
+                    Some("independent-workload"),
+                );
+                let _ = sender.send(result);
+            });
+            Self {
+                directory,
+                cancellation,
+                result,
+                worker: Some(worker),
+            }
+        }
+
+        fn wait_for(&self, event: &str) {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !self.directory.join(event).exists() {
+                match self.result.try_recv() {
+                    Ok(result) => panic!("runner returned before {event}: {result:?}"),
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        panic!("runner panicked before {event}")
+                    }
+                    Err(mpsc::TryRecvError::Empty) => {}
+                }
+                assert!(Instant::now() < deadline, "timed out waiting for {event}");
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        fn release(&self, event: &str) {
+            fs::write(self.directory.join(event), "").unwrap();
+        }
+
+        fn finish(mut self) -> io::Result<i32> {
+            let result = self
+                .result
+                .recv_timeout(Duration::from_secs(30))
+                .expect("runner did not finish after container cleanup");
+            self.worker.take().unwrap().join().unwrap();
+            result
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for MockRun {
+        fn drop(&mut self) {
+            // Release all gates before cancelling, so failed assertions cannot
+            // strand a worker or an in-progress cleanup subprocess.
+            let _ = fs::write(self.directory.join("allow-client-exit"), "");
+            let _ = fs::write(self.directory.join("allow-cleanup"), "");
+            self.cancellation.cancel();
+            if let Some(worker) = self.worker.take() {
+                let _ = worker.join();
             }
         }
     }
@@ -676,32 +727,12 @@ exit 2
     #[test]
     fn failed_docker_client_does_not_leave_its_independent_container_running() {
         let docker = MockDocker::new(false);
-        let cancellation = CancellationToken::default();
-        let watchdog_stop = cancellation.clone();
-        let directory = docker.directory.clone();
-        let watchdog = thread::spawn(move || {
-            let deadline = Instant::now() + Duration::from_secs(3);
-            while !directory.join("stopped").exists() {
-                if Instant::now() >= deadline {
-                    // Turn a missing normal-exit cleanup into an assertion
-                    // failure rather than hanging on the worker's open pipes.
-                    watchdog_stop.cancel();
-                    break;
-                }
-                thread::sleep(Duration::from_millis(5));
-            }
-        });
-        let result = run_command(
-            &mut |_| {},
-            Command::new(&docker.executable).args(["run", "17"]),
-            &mut None,
-            &cancellation,
-            Some("independent-workload"),
-        );
-        watchdog.join().unwrap();
-        let exit = result.unwrap();
-        assert_eq!(exit, 17);
-        assert!(docker.directory.join("started").exists());
+        let run = MockRun::start(&docker, "17");
+        run.wait_for("client-ready");
+        assert!(!docker.directory.join("stopped").exists());
+        run.release("allow-client-exit");
+        run.wait_for("cleanup-started");
+        assert_eq!(run.finish().unwrap(), 17);
         assert!(
             docker.directory.join("stopped").exists(),
             "CLI failure must not be reported until its workload has stopped"
@@ -712,34 +743,14 @@ exit 2
     #[test]
     fn stop_after_docker_client_exit_waits_for_container_cleanup() {
         let docker = MockDocker::new(true);
-        let cancellation = CancellationToken::default();
-        let stop = cancellation.clone();
-        let directory = docker.directory.clone();
-        let requester = thread::spawn(move || {
-            let deadline = Instant::now() + Duration::from_secs(3);
-            while !directory.join("cleanup-started").exists() {
-                if Instant::now() >= deadline {
-                    // Unblock a broken implementation before reporting the
-                    // missing cleanup, so this regression fails deterministically.
-                    stop.cancel();
-                    fs::write(directory.join("allow-cleanup"), "").unwrap();
-                    panic!("runner did not start cleanup");
-                }
-                thread::sleep(Duration::from_millis(5));
-            }
-            assert!(!directory.join("stopped").exists());
-            stop.cancel();
-            fs::write(directory.join("allow-cleanup"), "").unwrap();
-        });
-        let result = run_command(
-            &mut |_| {},
-            Command::new(&docker.executable).args(["run", "0"]),
-            &mut None,
-            &cancellation,
-            Some("independent-workload"),
-        );
-        requester.join().unwrap();
-        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
+        let run = MockRun::start(&docker, "0");
+        run.wait_for("client-ready");
+        run.release("allow-client-exit");
+        run.wait_for("cleanup-started");
+        assert!(!docker.directory.join("stopped").exists());
+        run.cancellation.cancel();
+        run.release("allow-cleanup");
+        assert_eq!(run.finish().unwrap_err().kind(), io::ErrorKind::Interrupted);
         assert!(
             docker.directory.join("stopped").exists(),
             "late Stop must wait for actual container termination"
