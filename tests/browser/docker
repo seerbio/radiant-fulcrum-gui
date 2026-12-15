@@ -1,0 +1,153 @@
+#!/usr/bin/env python3
+"""Controlled Docker replacement for the queue browser smoke tests."""
+
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import threading
+import time
+
+
+MARKER = "[queue-browser-simulation]"
+
+
+def record(events_path, event, step, args, **fields):
+    payload = {
+        "event": event,
+        "step": step,
+        "time_ns": time.time_ns(),
+        "pid": os.getpid(),
+        "args": args,
+        **fields,
+    }
+    descriptor = os.open(events_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    try:
+        os.write(descriptor, (json.dumps(payload) + "\n").encode("utf-8"))
+    finally:
+        os.close(descriptor)
+
+
+def state_path(events_path, name):
+    if not name or any(char not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-" for char in name):
+        sys.exit(f"{MARKER} invalid container name: {name!r}")
+    directory = Path(f"{events_path}.containers")
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return directory / f"{name}.json"
+
+
+def write_state(target, value):
+    temporary = target.with_suffix(f".{os.getpid()}.tmp")
+    temporary.write_text(json.dumps(value))
+    temporary.replace(target)
+
+
+def simulate_container(events_path, name, args):
+    """The worker survives a killed Docker CLI, like a real Docker container."""
+    library = args[args.index("--library") + 1]
+    step = Path(library).name
+    code = 17 if step.endswith("fail.tsv") else 0
+    stopped = threading.Event()
+    signal.signal(signal.SIGTERM, lambda *_: stopped.set())
+    target = state_path(events_path, name)
+    state = {"pid": os.getpid(), "step": step, "running": True, "args": args}
+    write_state(target, state)
+    record(events_path, "start", step, args, container=name, docker_cli_pid=os.getppid())
+    print(f"{MARKER} start {step}", flush=True)
+    if not stopped.wait(1.3):
+        print(f"{MARKER} progress {step} 🧬", flush=True)
+        stopped.wait(30 if step.startswith("stop-") or step == "client-fail.tsv" else 2.2)
+    if stopped.is_set():
+        print(f"{MARKER} container stopped {step}", flush=True)
+        record(events_path, "container-terminated", step, args, container=name, exit_code=143)
+        write_state(target, {**state, "running": False, "exit_code": 143})
+        return 143
+    print(f"{MARKER} finish {step}", flush=True)
+    if code:
+        print(f"{MARKER} simulated workflow failure", file=sys.stderr, flush=True)
+    record(events_path, "end", step, args, container=name, exit_code=code)
+    target.unlink(missing_ok=True)  # docker run --rm removes a normally finished container.
+    return code
+
+
+def remove_container(events_path, name, args):
+    target = state_path(events_path, name)
+    if not target.exists():
+        print(f"Error response from daemon: No such container: {name}", file=sys.stderr)
+        return 1
+    state = json.loads(target.read_text())
+    if not state["running"]:
+        record(events_path, "container-removed", state["step"], args, container=name)
+        target.unlink(missing_ok=True)
+        return 0
+
+    # Stop scenarios explicitly release this gate after asserting the GUI stays
+    # locked while the real simulated workload is still alive. There is no
+    # timing-dependent race between an immediate fake exit and the browser.
+    gate = target.with_suffix(".release")
+    gated = state["step"].startswith("stop-")
+    record(events_path, "remove-request", state["step"], args, container=name,
+           release_gate=str(gate) if gated else None, worker_pid=state["pid"])
+    deadline = time.monotonic() + 30
+    while gated and not gate.exists():
+        if time.monotonic() > deadline:
+            sys.exit(f"{MARKER} stop gate was not released.")
+        time.sleep(0.02)
+    try:
+        os.kill(state["pid"], signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    while json.loads(target.read_text())["running"]:
+        if time.monotonic() > deadline:
+            sys.exit(f"{MARKER} container did not terminate.")
+        time.sleep(0.02)
+    record(events_path, "container-removed", state["step"], args, container=name)
+    target.unlink(missing_ok=True)
+    gate.unlink(missing_ok=True)
+    print(name, flush=True)
+    return 0
+
+
+def main():
+    if os.environ.get("QUEUE_BROWSER_TEST") != "1":
+        sys.exit("Browser Docker shim requires QUEUE_BROWSER_TEST=1.")
+    events_path = os.environ.get("QUEUE_TEST_EVENTS", "")
+    if not events_path or not Path(events_path).is_absolute():
+        sys.exit("Browser Docker shim requires an absolute QUEUE_TEST_EVENTS path.")
+    args = sys.argv[1:]
+    if args and args[0] == "_simulate-container":
+        return simulate_container(events_path, args[1], json.loads(args[2]))
+    if args[:2] == ["rm", "--force"] and len(args) == 3:
+        return remove_container(events_path, args[2], args)
+    if args and args[0] == "pull":
+        print(f"{MARKER} image pull simulated", flush=True)
+        return 0
+    if "bash" in args and "-c" in args:
+        print(f"1.2.3 {MARKER}", flush=True)
+        return 0
+    if "radiant_fulcrum" not in args or "--library" not in args:
+        sys.exit(f"{MARKER} unexpected Docker arguments: {args!r}")
+    if "--name" not in args:
+        sys.exit(f"{MARKER} workflow must have a Docker container name.")
+    name = args[args.index("--name") + 1]
+    worker = subprocess.Popen([sys.executable, __file__, "_simulate-container", name, json.dumps(args)])
+    library = args[args.index("--library") + 1]
+    if Path(library).name == "client-fail.tsv":
+        # Model an attached CLI disconnecting while the actual container keeps
+        # processing. The runner must clean up even though Stop was not clicked.
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if Path(events_path).exists() and any(
+                row.get("event") == "start" and row.get("container") == name
+                for row in map(json.loads, Path(events_path).read_text().splitlines())
+            ):
+                return 23
+            time.sleep(0.01)
+        sys.exit(f"{MARKER} disconnected workflow never started.")
+    return worker.wait()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

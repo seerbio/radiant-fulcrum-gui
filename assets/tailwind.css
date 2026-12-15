@@ -196,6 +196,9 @@
   }
 }
 @layer utilities {
+  .visible {
+    visibility: visible;
+  }
   .absolute {
     position: absolute;
   }
@@ -220,12 +223,6 @@
   .right-4 {
     right: calc(var(--spacing) * 4);
   }
-  .z-0 {
-    z-index: 0;
-  }
-  .z-8 {
-    z-index: 8;
-  }
   .z-50 {
     z-index: 50;
   }
@@ -247,12 +244,6 @@
       max-width: 96rem;
     }
   }
-  .m-0 {
-    margin: calc(var(--spacing) * 0);
-  }
-  .m-8 {
-    margin: calc(var(--spacing) * 8);
-  }
   .mt-1 {
     margin-top: calc(var(--spacing) * 1);
   }
@@ -268,17 +259,11 @@
   .flex {
     display: flex;
   }
-  .h-0 {
-    height: calc(var(--spacing) * 0);
+  .hidden {
+    display: none;
   }
   .h-6 {
     height: calc(var(--spacing) * 6);
-  }
-  .h-8 {
-    height: calc(var(--spacing) * 8);
-  }
-  .h-9 {
-    height: calc(var(--spacing) * 9);
   }
   .h-32 {
     height: calc(var(--spacing) * 32);
@@ -301,9 +286,6 @@
   .min-h-0 {
     min-height: calc(var(--spacing) * 0);
   }
-  .w-0 {
-    width: calc(var(--spacing) * 0);
-  }
   .w-1\/3 {
     width: calc(1/3 * 100%);
   }
@@ -313,9 +295,6 @@
   .w-6 {
     width: calc(var(--spacing) * 6);
   }
-  .w-8 {
-    width: calc(var(--spacing) * 8);
-  }
   .w-full {
     width: 100%;
   }
@@ -324,6 +303,9 @@
   }
   .flex-1 {
     flex: 1;
+  }
+  .flex-shrink {
+    flex-shrink: 1;
   }
   .-translate-y-1\/2 {
     --tw-translate-y: calc(calc(1/2 * 100%) * -1);
@@ -337,6 +319,9 @@
   }
   .flex-col {
     flex-direction: column;
+  }
+  .flex-wrap {
+    flex-wrap: wrap;
   }
   .items-center {
     align-items: center;
@@ -502,6 +487,9 @@
     --tw-font-weight: var(--font-weight-semibold);
     font-weight: var(--font-weight-semibold);
   }
+  .break-all {
+    word-break: break-all;
+  }
   .whitespace-pre-wrap {
     white-space: pre-wrap;
   }
@@ -546,9 +534,6 @@
   .duration-200 {
     --tw-duration: 200ms;
     transition-duration: 200ms;
-  }
-  .\[q\:�\1f \] {
-    q: �;
   }
   .group-hover\:opacity-100 {
     &:is(:where(.group):hover *) {
@@ -618,6 +603,11 @@
       @media (hover: hover) {
         color: var(--color-red-800);
       }
+    }
+  }
+  .disabled\:cursor-not-allowed {
+    &:disabled {
+      cursor: not-allowed;
     }
   }
   .disabled\:opacity-50 {

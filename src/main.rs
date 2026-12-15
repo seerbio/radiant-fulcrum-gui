@@ -7,9 +7,11 @@ use dioxus::prelude::*;
 use components::{CliForm, ThemeToggle};
 
 mod components;
+mod log;
+mod queue;
 mod server_fns;
-mod types;
 mod storage;
+mod types;
 
 #[cfg(not(feature = "web"))]
 mod runner;
@@ -32,13 +34,11 @@ fn main() {
     {
         let menu = None;
 
-        let cfg = Config::new()
-            .with_menu(menu)
-            .with_window(
-                WindowBuilder::new()
-                    .with_title("Radiant")
-                    .with_always_on_top(false)
-            );
+        let cfg = Config::new().with_menu(menu).with_window(
+            WindowBuilder::new()
+                .with_title("Radiant")
+                .with_always_on_top(false),
+        );
         builder = builder.with_cfg(cfg);
     }
 

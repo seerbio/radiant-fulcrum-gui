@@ -125,3 +125,30 @@ jobs:
       - name: Build with Dioxus
         run:
           dx build --web --force-sequential true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install browser test dependencies
+        run: |
+          npm ci --prefix tests/browser
+          npm exec --prefix tests/browser -- playwright install --with-deps chromium
+      - name: Test queue and log controls in the browser
+        env:
+          QUEUE_BROWSER_TEST: '1'
+          IP: '127.0.0.1'
+          PORT: '8080'
+        run: |
+          mkdir -p test-results/browser
+          export PATH="$PWD/tests/browser:$PATH"
+          export QUEUE_TEST_EVENTS="$PWD/test-results/browser/events.jsonl"
+          export DIOXUS_PUBLIC_PATH="$PWD/target/dx/radiant-fulcrum-gui/debug/web/public"
+          target/dx/radiant-fulcrum-gui/debug/web/server > test-results/browser/server.log 2>&1 &
+          server_pid=$!
+          trap 'kill "$server_pid" 2>/dev/null || true' EXIT
+          node tests/browser/smoke.cjs
+      - name: Upload browser test evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: workflow-queue-browser
+          path: test-results/browser
