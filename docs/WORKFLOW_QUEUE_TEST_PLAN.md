@@ -1,6 +1,6 @@
-# Pfizer workflow queue test plan
+# Workflow queue test plan
 
-Base branch: `main`. Implementation branch: `feat/pfizer-workflow-queue`.
+Base branch: `main`.
 Jira: [PF-107](https://seerbio.atlassian.net/browse/PF-107), under epic PF-16;
 subtasks PF-108–PF-111, [PF-112 Stop](https://seerbio.atlassian.net/browse/PF-112),
 and [PF-113 Load queue](https://seerbio.atlassian.net/browse/PF-113).
@@ -10,7 +10,7 @@ All remain **In Progress**, assigned to Iman Mohtashemi, for review.
 
 The baseline Rust/Dioxus desktop and web GUI launches one Docker workflow from a `RunConfig`.
 The queue retains a complete, independent configuration snapshot per step and reuses that runner.
-This supports Pfizer's original eight requested features and the additional **Stop** and
+This supports the original eight requested features and the additional **Stop** and
 **Load queue** actions without changing scientific workflow algorithms.
 
 The desktop/server owns sequential execution. A failed step stops the queue and leaves later steps

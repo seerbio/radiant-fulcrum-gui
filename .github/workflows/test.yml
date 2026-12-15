@@ -150,5 +150,5 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: pfizer-queue-browser
+          name: workflow-queue-browser
           path: test-results/browser

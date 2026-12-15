@@ -60,7 +60,7 @@ In the web app, Docker runs on the server. A started queue continues if you leav
 but the refreshed page does not reconnect its live job monitor. Keep the page open to track progress.
 After a refresh, confirm the previous run has finished before starting another.
 
-Feature test cases and validation scope are documented in [Pfizer queue test plan](docs/PFIZER_QUEUE_TEST_PLAN.md).
+Feature test cases and validation scope are documented in [Workflow queue test plan](docs/WORKFLOW_QUEUE_TEST_PLAN.md).
 
 ## 📚 Documentation & Help
 
