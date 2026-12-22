@@ -158,7 +158,10 @@ mod server_fns {
 
         for entry in read_dir {
             let entry = entry.map_err(|e| e.to_string())?;
-            let metadata = entry.metadata().map_err(|e| e.to_string())?;
+            let Ok(metadata) = entry.path().metadata() else { continue };
+            if !metadata.is_file() && !metadata.is_dir() {
+                continue;
+            }
             let name = entry.file_name().to_string_lossy().to_string();
 
             if name.starts_with('.') {

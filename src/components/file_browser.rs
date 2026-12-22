@@ -1,6 +1,6 @@
 use dioxus::prelude::*;
 use crate::server_fns::{DirectoryListing, FileEntry, list_directory};
-use crate::components::cli_form::{LAST_DIRECTORY, update_last_dir};
+use crate::components::cli_form::{LAST_DIRECTORY, is_data_input, update_last_dir};
 use crate::components::dialog::{DialogContent, DialogRoot};
 
 const BROWSER_DIALOG_CLASS: &str =
@@ -27,7 +27,7 @@ const SELECT_BUTTON_CLASS: &str = "px-4 py-2 bg-blue-600 text-white rounded hove
 pub enum FileBrowserMode {
     File { extensions: Vec<String> },
     Directory,
-    MultiFile { extensions: Vec<String> },
+    DataFiles,
 }
 
 #[component]
@@ -84,7 +84,8 @@ pub fn FileBrowser(
         }
         match &mode_for_filter {
             FileBrowserMode::Directory => false, // Don't show files in directory mode
-            FileBrowserMode::File { extensions } | FileBrowserMode::MultiFile { extensions } => {
+            FileBrowserMode::DataFiles => is_data_input(entry.name.as_ref(), false),
+            FileBrowserMode::File { extensions } => {
                 if extensions.is_empty() {
                     return true;
                 }
@@ -137,7 +138,7 @@ pub fn FileBrowser(
                         match &mode {
                             FileBrowserMode::File { .. } => "Select File",
                             FileBrowserMode::Directory => "Select Directory",
-                            FileBrowserMode::MultiFile { .. } => "Select Files",
+                            FileBrowserMode::DataFiles => "Select .mzML files, .raw files and .d folders",
                         }
                     }
                     button {
@@ -181,6 +182,8 @@ pub fn FileBrowser(
                                     let entry_path = entry.path.clone();
                                     let entry_name = entry.name.clone();
                                     let entry_is_dir = entry.is_dir;
+                                    let data_folder = matches!(mode_for_toggle, FileBrowserMode::DataFiles)
+                                        && entry_is_dir && is_data_input(entry.name.as_ref(), true);
                                     let is_selected = selected.read().contains(&entry.path);
                                     let mode_clone = mode_for_toggle.clone();
                                     rsx! {
@@ -200,8 +203,8 @@ pub fn FileBrowser(
                                                         sel.remove(pos);
                                                     } else {
                                                         match &mode_clone {
-                                                            FileBrowserMode::MultiFile { .. } => {
-                                                                if !is_dir {
+                                                            FileBrowserMode::DataFiles => {
+                                                                if !is_dir || data_folder {
                                                                     sel.push(path.clone());
                                                                 }
                                                             }
@@ -224,7 +227,13 @@ pub fn FileBrowser(
                                             ondoubleclick: {
                                                 let path = entry_path.clone();
                                                 move |_| {
-                                                    if entry_is_dir {
+                                                    if data_folder {
+                                                        // Both click events have already toggled this dataset.
+                                                        let mut sel = selected.write();
+                                                        if !sel.contains(&path) {
+                                                            sel.push(path.clone());
+                                                        }
+                                                    } else if entry_is_dir {
                                                         navigate_to(path.clone());
                                                     }
                                                 }
