@@ -142,6 +142,7 @@ pub fn FilePathField(
 #[component]
 pub fn MultiFileField(
     title: String,
+    help_text: String,
     files: Vec<String>,
     on_remove: EventHandler<usize>,
     on_browse: EventHandler<MouseEvent>,
@@ -149,6 +150,7 @@ pub fn MultiFileField(
 ) -> Element {
     rsx! {
         FormSection { title: title,
+            p { class: "text-sm text-gray-500 dark:text-gray-400", "{help_text}" }
             div { class: FILE_LIST_CLASS,
                 if files.is_empty() {
                     "{empty_text}"

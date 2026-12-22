@@ -34,6 +34,28 @@ pub fn update_last_dir(path: &str) {
     *LAST_DIRECTORY.write() = Some(path.to_string());
 }
 
+pub(super) fn is_data_input(path: &Path, is_dir: bool) -> bool {
+    let Some(ext) = path.extension().and_then(|ext| ext.to_str()) else {
+        return false;
+    };
+    if is_dir {
+        ext.eq_ignore_ascii_case("d")
+    } else {
+        ext.eq_ignore_ascii_case("mzml") || ext.eq_ignore_ascii_case("raw")
+    }
+}
+
+#[cfg(any(feature = "desktop", test))]
+fn desktop_data_path(path: &Path) -> Option<&Path> {
+    if is_data_input(path, false) {
+        return Some(path);
+    }
+    if path.extension()?.eq_ignore_ascii_case("tdf") {
+        return path.parent().filter(|parent| is_data_input(parent, true));
+    }
+    None
+}
+
 fn get_filename(path: &str) -> &str {
     Path::new(path)
         .file_name()
@@ -64,7 +86,7 @@ enum BrowserTarget {
     Fasta,
     Config,
     ResultsDir,
-    MzmlFiles,
+    DataFiles,
 }
 
 fn cli_form_layout(file_browser_element: Element, params_panel: Element, output_panel: Element) -> Element {
@@ -175,7 +197,7 @@ impl CliFormState {
             BrowserTarget::ResultsDir => if let Some(path) = paths.first() {
                 self.results_dir.set(path.clone());
             },
-            BrowserTarget::MzmlFiles => self.add_mzml_files(paths),
+            BrowserTarget::DataFiles => self.add_mzml_files(paths),
         }
     }
 
@@ -213,7 +235,7 @@ impl CliFormState {
             missing.push("Results Directory");
         }
         if self.mzml_files.read().is_empty() {
-            missing.push("mzML Files");
+            missing.push("Data Files");
         }
 
         missing
@@ -330,17 +352,31 @@ pub fn CliForm() -> Element {
                         handle_file_selection(target, vec![path_str]);
                     }
                 }
-                BrowserTarget::MzmlFiles => {
+                BrowserTarget::DataFiles => {
                     let dialog = apply_last_dir(
                         rfd::AsyncFileDialog::new()
-                            .add_filter("mzML", &["mzML", "mzml"])
+                            .set_title("Select .mzML or .raw files, or the .tdf file inside a .d folder")
+                            .add_filter("Data files", &["mzML", "mzml", "MZML", "RAW", "raw", "tdf", "TDF"])
                     );
-                    if let Some(files) = dialog.pick_files().await {
-                        let new_paths: Vec<String> = files.iter().map(|f| f.path().display().to_string()).collect();
-                        if let Some(first) = new_paths.first() {
+                    if let Some(items) = dialog.pick_files().await {
+                        let paths: Vec<_> = items
+                            .iter()
+                            .map(|item| item.path())
+                            .filter(|path| path.is_file())
+                            .filter_map(desktop_data_path)
+                            .map(|path| path.display().to_string())
+                            .collect();
+                        let skipped = paths.len() != items.len();
+                        if let Some(first) = paths.first() {
                             update_last_dir_from_file(first);
+                            handle_file_selection(target, paths);
                         }
-                        handle_file_selection(target, new_paths);
+                        if skipped {
+                            rfd::AsyncMessageDialog::new()
+                                .set_title("Some selections were skipped")
+                                .set_description("Select .mzML or .raw files, or a .tdf file directly inside a .d folder.")
+                                .show().await;
+                        }
                     }
                 }
                 BrowserTarget::ResultsDir => {
@@ -365,7 +401,7 @@ pub fn CliForm() -> Element {
     let pick_config = move |_| pick_file(BrowserTarget::Config);
 
     #[cfg(feature = "desktop")]
-    let pick_mzml = move |_| pick_file(BrowserTarget::MzmlFiles);
+    let pick_data = move |_| pick_file(BrowserTarget::DataFiles);
 
     #[cfg(feature = "desktop")]
     let pick_results_dir = move |_| pick_file(BrowserTarget::ResultsDir);
@@ -380,7 +416,7 @@ pub fn CliForm() -> Element {
     let pick_config = move |_| show_browser.set(Some(BrowserTarget::Config));
 
     #[cfg(not(feature = "desktop"))]
-    let pick_mzml = move |_| show_browser.set(Some(BrowserTarget::MzmlFiles));
+    let pick_data = move |_| show_browser.set(Some(BrowserTarget::DataFiles));
 
     #[cfg(not(feature = "desktop"))]
     let pick_results_dir = move |_| show_browser.set(Some(BrowserTarget::ResultsDir));
@@ -469,9 +505,7 @@ pub fn CliForm() -> Element {
                 extensions: vec!["radiantConfig".into(), "toml".into(), "pythiaConfig".into()],
             }),
             Some(BrowserTarget::ResultsDir) => Some(FileBrowserMode::Directory),
-            Some(BrowserTarget::MzmlFiles) => Some(FileBrowserMode::MultiFile {
-                extensions: vec!["mzML".into(), "mzml".into()],
-            }),
+            Some(BrowserTarget::DataFiles) => Some(FileBrowserMode::DataFiles),
             None => None,
         };
 
@@ -527,14 +561,19 @@ pub fn CliForm() -> Element {
             }
 
             MultiFileField {
-                title: "mzML Files".to_string(),
+                title: "Data Files".to_string(),
+                help_text: if cfg!(feature = "desktop") {
+                    "Select .mzML or .raw files. For .d folders, select the analysis.tdf file inside.".to_string()
+                } else {
+                    "Select .mzML files, .raw files, or .d folders.".to_string()
+                },
                 files: mzml_files.read().clone(),
                 on_remove: move |idx| {
                     let mut files = mzml_files.read().clone();
                     files.remove(idx);
                     mzml_files.set(files);
                 },
-                on_browse: pick_mzml,
+                on_browse: pick_data,
             }
 
             FilePathField {
@@ -654,4 +693,41 @@ pub fn CliForm() -> Element {
     let output_text = output.read().clone();
     let output_panel = output_panel(output_text);
     cli_form_layout(file_browser_element, params_panel, output_panel)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn desktop_maps_only_direct_tdf_children_to_data_folders() {
+        for name in ["run.mzML", "run.raw"] {
+            assert_eq!(desktop_data_path(Path::new(name)), Some(Path::new(name)));
+        }
+        for folder in ["samples/run.d", "samples/run.D"] {
+            let parent = Path::new(folder);
+            for file in ["analysis.tdf", "other.TDF"] {
+                assert_eq!(desktop_data_path(&parent.join(file)), Some(parent));
+            }
+        }
+        for name in ["run.d", "run.tdf", "run/analysis.tdf", "run.d/sub/analysis.tdf", "run.d/analysis.tdf_bin"] {
+            assert_eq!(desktop_data_path(Path::new(name)), None);
+        }
+    }
+
+    #[test]
+    fn data_inputs_require_matching_extension_and_type() {
+        for name in ["run.mzML", "run.MZML", "run.raw", "run.RAW"] {
+            assert!(is_data_input(Path::new(name), false));
+            assert!(!is_data_input(Path::new(name), true));
+        }
+        for name in ["run.d", "run.D"] {
+            assert!(is_data_input(Path::new(name), true));
+            assert!(!is_data_input(Path::new(name), false));
+        }
+        for name in ["run", "run.d.zip", "run.raw.bak"] {
+            assert!(!is_data_input(Path::new(name), true));
+            assert!(!is_data_input(Path::new(name), false));
+        }
+    }
 }
